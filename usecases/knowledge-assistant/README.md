@@ -157,6 +157,7 @@ Or directly (it prompts for anything it can't discover):
 
 ```bash
 cd usecases/knowledge-assistant
+chmod +x deploy.sh
 ./deploy.sh
 ```
 
