@@ -18,6 +18,13 @@ connects to each as a remote MCP client over loopback. Redis (memory) and
 pgvector (vector store) are the toolkit's shared services; the assistant
 consumes them rather than deploying its own.
 
+Model calls go to the toolkit's **hybrid router** (`MODEL_NAME=hybrid-router`), a
+virtual model on LiteLLM that scores each prompt's complexity and routes it to a
+model of matching size. The recommended setup sends **simple** queries (lookups,
+short factual questions) to the small, fast **`qwen3-4b`** and **complex** ones
+(multi-step reasoning, comparisons, long synthesis) to the larger
+**`qwen3-30b-a3b`**. See [Model routing](#model-routing-hybrid-router).
+
 > ⚠️ **Demo only.** The internal knowledge base in [data.py](./src/mcp_server/data.py)
 > is 100% synthetic sample content: no real company data, no PII, no confidential
 > material. You can add your own files (PDF, Word, Markdown, text, HTML); see
@@ -29,29 +36,38 @@ consumes them rather than deploying its own.
 ## 1. Overview
 
 ```
-                    ┌──────────────────────── Pod ──────────────────────────┐
-  user (NL query)   │   ┌─────────────────────┐        ┌──────────────────┐ │
-  ───────────────►  │   │ knowledge-assistant │  MCP   │  knowledge-mcp   │ │
-   DevUI /v1/       │   │ (Agent Framework    │ ──────►│  (FastMCP, RAG)  │ │
-   responses @ :8090│   │  + DevUI, :8090)    │ loop-  │  :8000 /mcp      │ │
-                    │   │                     │ back   └────────┬─────────┘ │
-                    │   │                     │  MCP   ┌────────┴─────────┐ │
-                    │   │                     │ ──────►│  brave-mcp       │ │
-                    │   └───┬──────────┬──────┘ loop-  │  :8080 /mcp      │ │
-                    └───────┼──────────┼──────── back ─┼─────────┬────────┘
-             model calls    │          │ memory        │ embeds  │ web search
-                            ▼          ▼               ▼ + docs  ▼
-        ┌────────────────────────┐  ┌──────────┐  ┌──────────────┐ api.search.brave.com
-        │ LiteLLM                │  │ Redis    │  │ pgvector     │ (BRAVE_API_KEY)
-        │ litellm.litellm:4000   │  │ (shared, │  │ (agentdb,    │
-        │ chat + /v1/embeddings  │  │  memory) │  │  shared)     │
-        └────────────────────────┘  └──────────┘  └──────────────┘
-                  ── Intel Agent Toolkit / Inference Toolkit shared services ──
+                    ┌──────────────────────────────── Pod ────────────────────────────────┐
+                    │ ┌───────────────────────┐        ┌───────────────────┐              │
+  user (NL query)   │ │ knowledge-assistant   │  MCP   │ knowledge-mcp     │ vectors      │
+  ────────────────► │ │ (Agent Framework      │ ─────► │ (FastMCP, RAG)    │─────────┐    │
+  DevUI :8090       │ │  + DevUI, :8090)      │loopback│ :8000 /mcp        │         │    │
+  /v1/responses     │ │                       │        └───────────────────┘         │    │
+                    │ │                       │        ┌───────────────────┐         │    │
+                    │ │                       │  MCP   │ brave-mcp         │         │    │
+                    │ │                       │ ─────► │ (Brave Search)    │         │    │
+                    │ │                       │loopback│ :8080 /mcp        │         │    │
+                    │ │                       │        └─────────┬─────────┘         │    │
+                    │ └──┬──────────────────┬─┘                  │                   │    │
+                    └────┼──────────────────┼────────────────────┼───────────────────┼────┘
+             model calls │           memory │         web search │                   │
+                         ▼                  ▼                    ▼                   ▼
+             ┌───────────────────────┐ ┌──────────┐  ┌───────────────────────┐ ┌───────────┐
+             │ LiteLLM               │ │ Redis    │  │ api.search.brave.com  │ │ pgvector  │
+             │ litellm.litellm:4000  │ │ (shared, │  │ (public internet,     │ │ (agentdb, │
+             │ chat + /v1/embeddings │ │  memory) │  │  BRAVE_API_KEY)       │ │  shared)  │
+             └───────────────────────┘ └──────────┘  └───────────────────────┘ └───────────┘
+             LiteLLM, Redis, pgvector: Intel Agent / Inference Toolkit shared services
 ```
 
 - **Agent** (`src/agent.py`, `src/main.py`): a Microsoft Agent Framework agent
   served through DevUI on port `8090`. It exposes both MCP servers' tools to the
   LLM and keeps optional text-only conversation memory in the shared Redis.
+- **Hybrid router** (on LiteLLM, not in the pod): the agent calls the virtual
+  model `hybrid-router`. A rules-based classifier scores each prompt (no extra
+  model call) as `SIMPLE`, `MEDIUM`, `COMPLEX` or `REASONING`, and LiteLLM
+  forwards it to that tier's model: `qwen3-4b` for simple prompts,
+  `qwen3-30b-a3b` for complex ones. Nothing in this chart changes when you tune
+  the tiers.
 - **Knowledge MCP server** (`src/mcp_server/`): a FastMCP server exposing RAG
   tools over Streamable HTTP on port `8000`, backed by the toolkit's shared
   **PostgreSQL + pgvector** store (`src/mcp_server/vectorstore.py`). On startup it
@@ -102,7 +118,8 @@ overview). Your own files add to these collections or create new ones; see
 
   | Switch / setting | Needed for |
   |---|---|
-  | A **tool-calling chat model** in `llm_services_autodeploy_models` (default `qwen2-5-coder-14b`) | the agent (`MODEL_NAME`) |
+  | `"qwen3-4b"` and `"qwen3-30b-a3b"` in `llm_services_autodeploy_models` | the small and large chat models behind the router |
+  | `hybrid_router_enabled: true` plus the tier lists below | the `hybrid-router` model the agent calls (`MODEL_NAME`) |
   | `"bge-base-en"` added to `llm_services_autodeploy_models` | document and query embeddings (`EMBEDDING_MODEL`) |
   | `pgvector_enabled: true` (the agent-toolkit default) | the vector store; credentials in secret `pgvector/pgvector-credentials` (key `DATABASE_URL`) |
   | `redis_stack_enabled: true` | conversation memory (optional; `ENABLE_MEMORY=false` skips it) |
@@ -112,6 +129,8 @@ overview). Your own files add to these collections or create new ones; see
   `deploy.sh` labels the namespace for the Istio ambient mesh and Pod Security
   `restricted`, and warns if it isn't allowed to call LiteLLM yet
   (`PATCH_LITELLM_AUTHZ=true` patches the policy as a stop-gap).
+- The **hybrid router** set up to route between the two Qwen3 models; see
+  [Model routing](#model-routing-hybrid-router) below.
 - A **Brave Search API key** for web search, from
   [api-dashboard.search.brave.com](https://api-dashboard.search.brave.com/).
   Optional: set `ENABLE_WEB_SEARCH=false` (or leave the key empty) to run
@@ -124,77 +143,113 @@ overview). Your own files add to these collections or create new ones; see
   images. `deploy.sh` builds them into the cluster's containerd, or set
   `SKIP_BUILD=true` and point at a registry (see below).
 
+### Model routing (hybrid router)
+
+The hybrid router creates one virtual model, `hybrid-router`, that the agent
+calls. By default every tier points at a single model, so set the tier lists to
+send simple prompts to `qwen3-4b` and complex ones to `qwen3-30b-a3b`. In
+`env/<env>/config.agent-toolkit.yaml` (or `config.inference.yaml`):
+
+```yaml
+llm_services_autodeploy_models: ["qwen3-4b", "qwen3-30b-a3b", "bge-base-en"]
+
+hybrid_router_enabled: true
+hybrid_router_default_model: qwen3-4b          # fallback
+hybrid_router_tier_candidates:
+  SIMPLE:    ["qwen3-4b"]
+  MEDIUM:    ["qwen3-4b", "qwen3-30b-a3b"]     # the router learns which is faster
+  COMPLEX:   ["qwen3-30b-a3b"]
+  REASONING: ["qwen3-30b-a3b"]
+```
+
+Then run `./toolkit_manager.sh install agent-toolkit -- -e litellm_reconcile=true`. 
+A LiteLLM release that is already running keeps its old router settings until you 
+also set `litellm_reconcile: true` for that install.
+
+- **Both models must support tool calling.** Whichever model the router picks
+  has to call the MCP tools; if one is served without a tool-call parser, queries
+  routed to it are answered in plain text without searching. The Qwen3
+  Instruct-2507 models support tool calling.
+- **Tiers come from prompt complexity**, scored by length, code, reasoning
+  markers and multi-step patterns. A short "how many PTO days do I get?" lands
+  in `SIMPLE`; "compare the remote-work and expense policies and draft a summary
+  for new hires" lands in `COMPLEX`. Tune the cut-offs with
+  `hybrid_router_tier_boundaries` (defaults `0.15`, `0.35`, `0.60`).
+- **See which model answered** in the LiteLLM logs
+  (`kubectl logs -n litellm deploy/litellm -c litellm -f`, one
+  `tier=... -> <model>` line per request) or in the Langfuse trace.
+
+Without the router, set `MODEL_NAME` to a single tool-calling model such as
+`qwen3-30b-a3b`; nothing else in this use case changes.
+
 ---
 
 ## 3. Quick Start
 
-`deploy.sh` does everything. It builds all three images (agent, knowledge MCP,
-Brave MCP), creates and labels the namespace, and auto-discovers the LiteLLM
-URL/key, the authenticated Redis URL, the pgvector `DATABASE_URL` and the Langfuse
-keys. Then it installs the Helm chart with an HTTPRoute on the platform's Envoy
-Gateway (`eg-gateway`, which terminates TLS, so no certificate is needed). On
-containerd clusters it builds with nerdctl into the `k8s.io` namespace so the
-kubelet can use the images locally (`pullPolicy: IfNotPresent`).
+`deploy.sh` builds the three images (agent, knowledge MCP, Brave MCP) into the
+cluster's containerd, prepares the namespace, and installs the Helm chart with an
+HTTPRoute on `eg-gateway` (which terminates TLS). It auto-discovers the base
+domain, the LiteLLM URL and key, the Redis URL, the pgvector `DATABASE_URL` and the
+Langfuse keys, and prompts only for what it can't find.
 
-Run it interactively (it prompts for anything it can't discover, e.g. the model
-and the Brave key):
+### Step 1: Set the configuration
+
+From the repo root, copy the shared config and fill in your values:
 
 ```bash
-cd usecases/knowledge-assistant
-./deploy.sh
+cp config.env config.local.env
+$EDITOR config.local.env
 ```
 
-Or non-interactively by passing config through the environment (replace the
-dummy values with your own):
+| Variable | Required | Value |
+|---|---|---|
+| `MODEL_NAME` or `KNOWLEDGE_MODEL_NAME` | yes | `hybrid-router` (see [Model routing](#model-routing-hybrid-router)), or one tool-calling model. `KNOWLEDGE_MODEL_NAME` applies to this use case only and wins over `MODEL_NAME`. |
+| `BRAVE_API_KEY` | for web search | Your Brave Search API key. Leave empty for internal-knowledge-only. |
+| `CLUSTER_URL` | no | Base domain, e.g. `inteltoolkits.ai` (auto-discovered from `eg-gateway`) |
+| `OPENAI_API_KEY` | no | LiteLLM key (defaults to the master key; a virtual key is recommended) |
+
+Optional settings, exported in the same shell:
 
 ```bash
-cd usecases/knowledge-assistant
-
-CLUSTER_URL="solutions.ai" \
-OPENAI_API_KEY="sk-your-litellm-key" \
-MODEL_NAME="qwen2-5-coder-14b" \
-BRAVE_API_KEY="your-brave-search-api-key" \
-./deploy.sh
+export ENABLE_WEB_SEARCH=false        # no Brave sidecar, even with a key set
+export DOCS_PERSISTENCE=true          # keep documents on a PVC (see section 4)
+# Use prebuilt images instead of building:
+export SKIP_BUILD=true AGENT_IMAGE=myregistry/knowledge-assistant:1.0 \
+       MCP_IMAGE=myregistry/knowledge-mcp:1.0 BRAVE_IMAGE=myregistry/knowledge-brave-mcp:1.0
 ```
 
-From the repo root, the orchestrator reads the shared `config.local.env` and hands
-off to this same `deploy.sh`:
+Then load the config:
 
 ```bash
-cp config.env config.local.env && $EDITOR config.local.env   # set BRAVE_API_KEY too
 set -a && source config.local.env && set +a
+```
+
+### Step 2: Add your documents (optional)
+
+Put your files in `usecases/knowledge-assistant/src/docs/<collection>/`; they are
+baked into the knowledge MCP image at build time. See
+[Adding your own documents](#4-adding-your-own-documents).
+
+### Step 3: Deploy
+
+From the repo root:
+
+```bash
 ./deploy-usecase.sh knowledge-assistant --mode kubernetes
 ```
 
-`config.env` sets `MODEL_NAME` for every use case. To give this assistant a
-different model (for example a hybrid-router model from `hybrid_router_enabled`,
-whose tier candidates must all support tool calling), set `KNOWLEDGE_MODEL_NAME`.
-
-To run **internal-knowledge-only** (no Brave sidecar, no API key needed):
+Or run the use case's script directly (same result):
 
 ```bash
-ENABLE_WEB_SEARCH=false ./deploy.sh
+cd usecases/knowledge-assistant && ./deploy.sh
 ```
 
-To skip the build (e.g. images already pushed to a registry):
-
-```bash
-SKIP_BUILD=true \
-  AGENT_IMAGE=myregistry/knowledge-assistant:1.0 \
-  MCP_IMAGE=myregistry/knowledge-mcp:1.0 \
-  BRAVE_IMAGE=myregistry/knowledge-brave-mcp:1.0 \
-  ./deploy.sh
-```
-
-To include your own documents, put them in `src/docs/<collection>/` before running
-`deploy.sh`; see [Adding your own documents](#4-adding-your-own-documents).
-
-Then open the DevUI (or port-forward) and chat:
+### Step 4: Open the DevUI
 
 ```bash
 # Via the gateway (add "<eg-gateway-ip> knowledge-assistant.<base_domain_name>" to
 # /etc/hosts and trust env/local/logs/ai-solutions-ca.crt, or accept the self-signed cert):
-#   https://knowledge-assistant.solutions.ai
+#   https://knowledge-assistant.inteltoolkits.ai
 
 # Or locally:
 kubectl port-forward -n knowledge-assistant svc/knowledge-assistant 8090:8090
@@ -216,8 +271,9 @@ Search the web for the latest news on retrieval-augmented generation.
 **Healthy response:** the assistant calls `search_knowledge` and answers with the
 policy details, citing the source by title and id (e.g. "Paid Time Off (PTO)
 Policy (HR-001)"). The last prompt calls a Brave tool and includes links. If it
-answers without calling tools, your `MODEL_NAME` probably doesn't support tool
-calling.
+answers without calling tools, the model that answered probably doesn't support
+tool calling; check which one the router picked (see
+[Model routing](#model-routing-hybrid-router)).
 
 > **TLS is handled by the gateway.** `eg-gateway` terminates TLS for
 > `*.<base_domain_name>` with its wildcard secret `gateway-tls`. The chart's HTTPRoute
@@ -373,7 +429,7 @@ pgvector credentials).
 |---|---|---|
 | `OPENAI_BASE_URL` | `http://litellm.litellm.svc.cluster.local:4000/v1` | LiteLLM OpenAI-compatible URL (auto-discovered) |
 | `OPENAI_API_KEY` | — (required) | LiteLLM key (falls back to `litellm-master-key`; a virtual key is recommended) |
-| `MODEL_NAME` | — (required) | Model in LiteLLM (e.g. `qwen2-5-coder-14b`); **must support tool calling**. `deploy.sh` takes `KNOWLEDGE_MODEL_NAME` first when set. |
+| `MODEL_NAME` | — (required) | Model the agent calls in LiteLLM. Recommended: `hybrid-router` (routes to `qwen3-4b` / `qwen3-30b-a3b`); a single model such as `qwen3-30b-a3b` also works. **Every model it can reach must support tool calling.** `deploy.sh` takes `KNOWLEDGE_MODEL_NAME` first when set. |
 | `KNOWLEDGE_MCP_URL` | `http://localhost:8000/mcp` | Internal knowledge MCP endpoint (loopback in sidecar mode) |
 | `BRAVE_MCP_URL` | `http://localhost:8080/mcp` | Brave Search MCP endpoint (loopback in sidecar mode) |
 | `ENABLE_WEB_SEARCH` | `true` | Set `false` to disable the web-search tools (internal knowledge only) |
@@ -488,7 +544,7 @@ embeddings.
 ```bash
 export LITELLM_URL=https://litellm.solutions.ai/v1   # https://litellm.<base_domain_name>/v1
 export LITELLM_API_KEY=sk-your-litellm-key          # LiteLLM virtual key
-export MODEL_NAME=qwen2-5-coder-14b                 # must support tool calling
+export MODEL_NAME=hybrid-router                     # or one tool-calling model, e.g. qwen3-30b-a3b
 export EMBEDDING_MODEL=bge-base-en                  # must be served by LiteLLM
 export BRAVE_API_KEY=your-brave-search-api-key      # for web search
 
@@ -581,7 +637,9 @@ docker compose down -v   # ...and also delete the bundled pgvector and Redis dat
 
 | Symptom | Likely cause / fix |
 |---|---|
-| Agent replies but never searches the knowledge base | `MODEL_NAME` doesn't support tool/function calling; pick a tool-capable instruct model. |
+| Agent replies but never searches the knowledge base | The model that answered doesn't support tool/function calling. With the router, check the LiteLLM log line (`tier=... -> <model>`) and make sure every model in `hybrid_router_tier_candidates` is a tool-capable instruct model. |
+| `model not found` / `400` for `hybrid-router` | The router isn't installed. Set `hybrid_router_enabled: true`, deploy `qwen3-4b` and `qwen3-30b-a3b`, and re-run the install (with `litellm_reconcile: true` if LiteLLM was already running). Or set `MODEL_NAME` to a single model. |
+| Every query goes to the same model | The tier lists still point every tier at the default model. Set `hybrid_router_tier_candidates` as in [Model routing](#model-routing-hybrid-router) and re-install with `litellm_reconcile: true`. |
 | Startup log: "Could not resolve an MCP Streamable-HTTP tool class" | The Agent Framework MCP client class name differs in your installed version. Run `python -c "import agent_framework; print([n for n in dir(agent_framework) if 'MCP' in n.upper()])"` and update `_resolve_mcp_tool_class()` / pin the version in `requirements.txt`. |
 | LLM or embedding calls fail with `RBAC: access denied` / connection reset | Namespace not allowed to reach LiteLLM. Add `knowledge-assistant` to `litellm_allowed_namespaces` and re-run `./es_auto_installer.sh install agent-toolkit` (or redeploy with `PATCH_LITELLM_AUTHZ=true`). |
 | `knowledge-mcp` never becomes Ready | It blocks on startup until pgvector is reachable and the corpus is embedded. Check `kubectl logs -n knowledge-assistant deploy/knowledge-assistant -c knowledge-mcp` for "Waiting for Postgres" (pgvector not reachable: check `pgvector_enabled`, `kubectl get pods -n pgvector`, and `PGVECTOR_URL`) or embedding errors. |

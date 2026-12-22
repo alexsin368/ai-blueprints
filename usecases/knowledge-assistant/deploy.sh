@@ -204,6 +204,9 @@ prompt_if_empty CLUSTER_URL \
 
 prompt_secret_if_empty OPENAI_API_KEY \
   "LiteLLM API key (OPENAI_API_KEY)"
+[[ -n "${OPENAI_API_KEY}" ]] || die "OPENAI_API_KEY is empty and could not be read from secret litellm/litellm-master-key.
+        Check: kubectl get secret litellm-master-key -n litellm   (needs read access to the litellm namespace)
+        Or set OPENAI_API_KEY (a LiteLLM virtual key) in config.local.env and re-run."
 
 # config.env sets MODEL_NAME for every use case. KNOWLEDGE_MODEL_NAME overrides it
 # here only, e.g. to point this assistant at a hybrid-router model.
