@@ -128,7 +128,7 @@ in-cluster service URLs.
 
 | Deployment mode | Requires |
 |---|---|
-| **Kubernetes** (cluster) | `kubectl`, `helm`, a kubeconfig with access to the Intel® Agent Toolkit cluster (`env/local/kubeconfig.yaml` in your Toolkit Manager checkout), and `nerdctl` (present on containerd clusters — the default) **or** `docker`. That's it: each `deploy.sh` builds the use case's image into the cluster's containerd `k8s.io` namespace (so the kubelet uses it with `pullPolicy: IfNotPresent`). On containerd, `nerdctl build` needs `buildkitd` — **the deploy installs and starts it for you** (see below); you don't set it up by hand. |
+| **Kubernetes** (cluster) | `kubectl`, `helm`, a kubeconfig with access to the Intel® Agent Toolkit cluster (`env/local/kubeconfig.yaml` in your Toolkit Manager checkout), and `nerdctl` (for containerd clusters, the default; [install it](#installing-nerdctl) if it's missing) **or** `docker`. That's it: each `deploy.sh` builds the use case's image into the cluster's containerd `k8s.io` namespace (so the kubelet uses it with `pullPolicy: IfNotPresent`). On containerd, `nerdctl build` needs `buildkitd` — **the deploy installs and starts it for you** (see below); you don't set it up by hand. |
 | **Docker** (local dev) | Docker Engine 24+ with Docker Compose v2, and a reachable LLM endpoint (e.g. `https://litellm.<base_domain_name>/v1` + a LiteLLM key) |
 
 > **Building images (automatic).** Blueprints ship with local (`:latest`) image
@@ -136,6 +136,33 @@ in-cluster service URLs.
 > runs [`scripts/ensure-image-builder.sh`](scripts/ensure-image-builder.sh), which
 > installs and starts `buildkitd` if it isn't already running and pre-stages base
 > images (so builds also work behind a corporate proxy).
+
+#### Installing nerdctl
+
+Toolkit Manager doesn't install nerdctl. On the node where you run `deploy.sh`
+(the one with containerd), install the binary from the latest release. Export
+`http_proxy`/`https_proxy` first if the node is behind a proxy, and use
+`linux-arm64` in the file name on ARM:
+
+```bash
+# Latest version, read from the release redirect (the GitHub API often returns 403
+# behind a shared proxy IP because of its unauthenticated rate limit)
+VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/containerd/nerdctl/releases/latest | sed 's#.*/tag/v##')
+echo "$VER"   # e.g. 2.x.y; if it prints a URL or nothing, set VER by hand from the releases page
+
+curl -fsSLO "https://github.com/containerd/nerdctl/releases/download/v${VER}/nerdctl-${VER}-linux-amd64.tar.gz"
+sudo tar -C /usr/local/bin -xzf "nerdctl-${VER}-linux-amd64.tar.gz" nerdctl
+rm "nerdctl-${VER}-linux-amd64.tar.gz"
+
+sudo nerdctl --namespace k8s.io images | head   # lists the cluster's images
+```
+
+- **BuildKit is not needed here:** `deploy.sh` installs and starts `buildkitd` itself (see above).
+- **`sudo: nerdctl: command not found`:** sudo's `secure_path` doesn't include
+  `/usr/local/bin`. Link it: `sudo ln -s /usr/local/bin/nerdctl /usr/bin/nerdctl`.
+- **Download returns 403:** the proxy blocks GitHub downloads. Download the
+  tarball on another machine from the
+  [releases page](https://github.com/containerd/nerdctl/releases) and copy it to the node.
 
 ---
 
