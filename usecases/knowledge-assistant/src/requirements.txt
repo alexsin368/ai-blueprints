@@ -27,3 +27,8 @@ python-dotenv==1.2.3
 
 # Observability
 langfuse==4.15.4
+# Pinned <1.46: opentelemetry-sdk 1.46.0 removed opentelemetry.sdk._logs.LoggingHandler,
+# which agent-framework-core 1.19.0 imports in configure_otel_providers() (the agent
+# crashed at startup whenever Langfuse keys were set).
+opentelemetry-api==1.45.3
+opentelemetry-sdk==1.45.3
